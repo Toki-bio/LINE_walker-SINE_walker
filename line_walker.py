@@ -101,6 +101,23 @@ def run(cmd, cwd=None):
     return r.stdout
 
 
+def mafft_loci(infile, outfile, args):
+    """MAFFT for the long-locus evidence alignments.
+
+    Review 2026-12-06: --localpair --maxiterate 1000 needs memory growing with
+    the square of the sequence length; evidence loci are consensus-length plus
+    the hit span (tens of kb) and killed the run (OOM at 32 GB).  Long inputs
+    use the faster FFT-NS-i-like setting; short ones keep --localpair.
+    """
+    lens = [len(x) for _, x in read_multi_fasta(infile)]
+    if lens and (max(lens) > 6000 or sum(lens) > 60000):
+        run(f"mafft --thread {args.mafft_threads} --retree 2 --maxiterate 2 "
+            f"--nuc --reorder --quiet {infile} > {outfile}")
+    else:
+        run(f"mafft --thread {args.mafft_threads} --localpair --maxiterate 1000 "
+            f"--ep 0.123 --nuc --reorder --quiet {infile} > {outfile}")
+
+
 def load_chrom_sizes(fai_path):
     """Parse .fai → {chrom: length}."""
     sizes = {}
@@ -111,15 +128,27 @@ def load_chrom_sizes(fai_path):
     return sizes
 
 
-def majority_consensus(aligned_seqs, min_depth=2):
+def majority_consensus(aligned_seqs, min_depth=2, direction=None,
+                       min_agree=0.0, win=20):
     """Majority-rule consensus from aligned sequence strings.
 
     Positions where gaps outnumber bases are skipped (natural trimming).
+
+    Review 2026-12-06: the plain plurality base was emitted even where the
+    aligned sequences disagreed completely (flanks that have run past the end
+    of the element hold unrelated genomic sequence), so the walk never saw the
+    end of an element and appended noise.  With direction and min_agree > 0
+    every kept column gets its agreement (top base / all bases); walking
+    outward from the anchor (index 0 for 5prime/upstream/left, the end
+    otherwise), the consensus is cut at the first window of `win` columns
+    whose mean agreement is below min_agree.  A short or empty result then
+    ends the walk at the element end.
     """
     if not aligned_seqs:
         return ''
     maxlen = max(len(s) for s in aligned_seqs)
     cons = []
+    agree = []
     for i in range(maxlen):
         counts = {}
         gaps = 0
@@ -131,7 +160,31 @@ def majority_consensus(aligned_seqs, min_depth=2):
                 gaps += 1
         total = sum(counts.values())
         if total >= min_depth and total > gaps:
-            cons.append(max(counts, key=counts.get))
+            top = max(counts, key=counts.get)
+            cons.append(top)
+            agree.append(counts[top] / total)
+    if direction is None or min_agree <= 0 or not cons:
+        return ''.join(cons)
+    outward_start = direction in ('5prime', 'upstream', 'left')
+    if outward_start:
+        cons = cons[::-1]
+        agree = agree[::-1]
+    # walk from the anchor (inner end) outward; cut at the first weak window
+    cut = len(cons)
+    if len(cons) >= win:
+        run = sum(agree[:win])
+        for i in range(len(cons) - win + 1):
+            if i > 0:
+                run += agree[i + win - 1] - agree[i - 1]
+            if run / win < min_agree:
+                cut = i
+                break
+    else:
+        if sum(agree) / len(agree) < min_agree:
+            cut = 0
+    cons = cons[:cut]
+    if outward_start:
+        cons = cons[::-1]
     return ''.join(cons)
 
 
@@ -197,8 +250,17 @@ def run_sear(sear_wd, query_fa, search_n, threads, extra_flags=''):
     return bed if os.path.exists(bed) else None
 
 
+# Review 2026-12-06: sear runs ssearch36 -z 11 (shuffled-library statistics,
+# seeded from the clock), so the bitscore of the same hit changes by 1-3 % from
+# run to run.  The pool cut (top x min_bitscore_frac) sits on those values and
+# the same toy genome gave different walks.  By default hits are therefore
+# ranked and pooled by identity x aligned length (BED columns 4 and 5, which
+# do not change); the original bitscore stays in 'bitscore_raw'.
+RANK_SCORE = 'identity_x_length'
+
+
 def parse_bed7(path):
-    """Parse 7-column sear BED → list of dicts, sorted by bitscore desc."""
+    """Parse 7-column sear BED → list of dicts, sorted by score desc."""
     hits = []
     with open(path) as fh:
         for line in fh:
@@ -208,12 +270,18 @@ def parse_bed7(path):
             strand = p[5].strip().replace(',', '')
             if strand not in ('+', '-'):
                 strand = '+'
+            hom, ln, bs = float(p[3]), int(p[4]), float(p[6])
+            score = round(hom / 100.0 * ln, 1) if RANK_SCORE == 'identity_x_length' else bs
             hits.append(dict(
                 chrom=p[0], start=int(p[1]), end=int(p[2]),
-                homology=float(p[3]), length=int(p[4]),
-                strand=strand, bitscore=float(p[6])
+                homology=hom, length=ln,
+                strand=strand, bitscore=score, bitscore_raw=bs
             ))
-    hits.sort(key=lambda h: h['bitscore'], reverse=True)
+    # Review 2026-12-06: ties in bitscore kept the order in which the
+    # parallel sear wrote them, which changed from run to run and with
+    # it the vsearch clusters and the whole walk.  Fully ordered key now.
+    hits.sort(key=lambda h: (-h['bitscore'], h['chrom'], h['start'],
+                             h['end'], h['strand']))
     return hits
 
 
@@ -284,18 +352,30 @@ def deduplicate_hits_by_locus(hits, window_bp):
     return kept
 
 
-def select_hits_for_clustering(all_hits, cluster_hits, min_bitscore_frac):
+def select_hits_for_clustering(all_hits, cluster_hits, min_bitscore_frac,
+                               min_pool=0, floor=0.5):
     """Select a broader, score-filtered pool of hits for flank clustering.
 
     The old logic used only the first --top-hits entries, which can miss a
     coherent family if the high-scoring tail is spread across many near-ties.
+
+    Review 2026-12-06: with a fixed fraction an old, diverged family (copies
+    at 65-85 % identity, bitscores spread from the top down) left only a few
+    hits above top x 0.90, fewer than --branch-min, and the walk stopped at
+    step 1 although dozens of copies had been found.  If fewer than min_pool
+    hits pass, the fraction is lowered in steps of 0.05, down to `floor`,
+    until min_pool hits pass.
     """
     if not all_hits:
         return []
 
     top_bitscore = all_hits[0]['bitscore']
-    min_bitscore = top_bitscore * min_bitscore_frac
-    selected = [h for h in all_hits if h['bitscore'] >= min_bitscore]
+    frac = min_bitscore_frac
+    while True:
+        selected = [h for h in all_hits if h['bitscore'] >= top_bitscore * frac]
+        if len(selected) >= min_pool or frac <= floor + 1e-9:
+            break
+        frac = max(floor, frac - 0.05)
     return selected[:cluster_hits]
 
 
@@ -321,7 +401,8 @@ def build_seed_hit_bank(seed_fa, source_genome, source_sear_wd, outdir, csizes,
         return None, dict(status='no_seed_hits')
 
     selected_hits = select_hits_for_clustering(
-        all_hits, args.bank_max_seed_hits, args.min_bitscore_frac
+        all_hits, args.bank_max_seed_hits, args.min_bitscore_frac,
+        min_pool=args.branch_min, floor=args.min_bitscore_floor
     )
     if len(selected_hits) < args.branch_min:
         return None, dict(
@@ -459,7 +540,8 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
         return [], None
 
     selected_hits = select_hits_for_clustering(
-        all_hits, args.cluster_hits, args.min_bitscore_frac
+        all_hits, args.cluster_hits, args.min_bitscore_frac,
+        min_pool=args.branch_min, floor=args.min_bitscore_floor
     )
     if len(selected_hits) < args.branch_min:
         return [], None
@@ -490,7 +572,7 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
     print(f"  [{tag}] extended: MAFFT aligning {len(seqs)} sequences "
           f"({args.extended_flank} bp flanks) ...")
     try:
-        run(f"mafft --thread {args.threads} --threadtb {args.threads} "
+        run(f"mafft --thread {args.mafft_threads} "
             f"--localpair --maxiterate 1000 --ep 0.123 --nuc --reorder "
             f"--quiet {ext_flanks_fa} > {ext_aligned_fa}", cwd=ext_sd)
     except RuntimeError:
@@ -530,7 +612,9 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
                   f"rescue largest cluster ({len(largest)} seqs)")
         elif os.path.exists(ext_aligned_fa):
             aligned = read_multi_fasta(ext_aligned_fa)
-            cons = majority_consensus([s for _, s in aligned])
+            cons = majority_consensus([s for _, s in aligned],
+                                  direction=args.direction,
+                                  min_agree=args.min_agree)
             cons = trim_anchor_overlap(cons, args.direction,
                                        args.anchor_overlap)
             if len(cons) >= 30:
@@ -564,7 +648,7 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
             aligned = read_multi_fasta(ext_aligned_fa)
         elif len(members) > 1:
             try:
-                run(f"mafft --thread {args.threads} --localpair "
+                run(f"mafft --thread {args.mafft_threads} --localpair "
                     f"--maxiterate 1000 --ep 0.123 --nuc --reorder --quiet "
                     f"{cfa} > {calign}", cwd=ext_sd)
             except RuntimeError:
@@ -573,7 +657,9 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
         else:
             aligned = members
 
-        cons = majority_consensus([s for _, s in aligned])
+        cons = majority_consensus([s for _, s in aligned],
+                                  direction=args.direction,
+                                  min_agree=args.min_agree)
         cons = trim_anchor_overlap(cons, args.direction, args.anchor_overlap)
         if len(cons) < 30:
             print(f"  [{tag}] extended cluster {label}: consensus only "
@@ -672,7 +758,8 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
 
     top = all_hits[:args.top_hits]
     cluster_hits = select_hits_for_clustering(
-        all_hits, args.cluster_hits, args.min_bitscore_frac
+        all_hits, args.cluster_hits, args.min_bitscore_frac,
+        min_pool=args.branch_min, floor=args.min_bitscore_floor
     )
     stats['hits_total'] = len(all_hits)
     stats['hits_used']  = len(top)
@@ -711,7 +798,7 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
     # 4 ── MAFFT align flanks ──────────────────────────────────────────
     aligned_fa = os.path.join(sd, 'aligned.fa')
     print(f"  [{tag}] MAFFT aligning {len(seqs)} flanks ...")
-    run(f"mafft --thread {args.threads} --threadtb {args.threads} "
+    run(f"mafft --thread {args.mafft_threads} "
         f"--localpair --maxiterate 1000 --ep 0.123 --nuc --reorder --quiet "
         f"{flanks_fa} > {aligned_fa}", cwd=sd)
 
@@ -761,7 +848,9 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
                   f"rescue largest cluster ({len(largest)} seqs)")
         elif os.path.exists(aligned_fa):
             aln_entries = read_multi_fasta(aligned_fa)
-            aln_cons = majority_consensus([s for _, s in aln_entries])
+            aln_cons = majority_consensus([s for _, s in aln_entries],
+                                          direction=args.direction,
+                                          min_agree=args.min_agree)
             aln_cons = trim_anchor_overlap(aln_cons, args.direction,
                                            args.anchor_overlap)
             if len(aln_cons) >= 30:
@@ -801,14 +890,16 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
             # Reuse the full MAFFT alignment already computed in step 4
             aligned = read_multi_fasta(aligned_fa)
         elif len(members) > 1:
-            run(f"mafft --thread {args.threads} --localpair "
+            run(f"mafft --thread {args.mafft_threads} --localpair "
                 f"--maxiterate 1000 --ep 0.123 --nuc --reorder --quiet "
                 f"{cfa} > {calign}", cwd=sd)
             aligned = read_multi_fasta(calign)
         else:
             aligned = members
 
-        cons = majority_consensus([s for _, s in aligned])
+        cons = majority_consensus([s for _, s in aligned],
+                                  direction=args.direction,
+                                  min_agree=args.min_agree)
         cons = trim_anchor_overlap(cons, args.direction, args.anchor_overlap)
 
         if len(cons) < 30:
@@ -846,6 +937,11 @@ def collect_spanning_loci(run_outdir, branch, merge_window):
 
     # Step 1 anchors
     step1_bed = os.path.join(run_outdir, f'step_001{bp_suffix}', 'sear_hits.bed')
+    if not os.path.exists(step1_bed):
+        # a forked branch gets its label only after step 1, so step 1 itself
+        # has no branch suffix (review 2026-12-06: forked branches found "no
+        # step-1 loci" and lost their spanning evidence)
+        step1_bed = os.path.join(run_outdir, 'step_001', 'sear_hits.bed')
     if not os.path.exists(step1_bed) or os.path.getsize(step1_bed) == 0:
         return []
     anchors = parse_bed7(step1_bed)   # already sorted by bitscore desc
@@ -854,6 +950,7 @@ def collect_spanning_loci(run_outdir, branch, merge_window):
 
     groups = [
         {'chrom': h['chrom'], 'strand': h['strand'],
+         'a_start': h['start'], 'a_end': h['end'],
          'min_start': h['start'], 'max_end': h['end'],
          'bitscore': h['bitscore'], 'steps': {1}, 'n_hits': 1}
         for h in anchors
@@ -935,23 +1032,26 @@ def export_spanning_evidence(finished, run_outdir, walk_genome, walk_csizes,
             for i, g in enumerate(top, start=1):
                 clen = walk_csizes.get(g['chrom'], 10**9)
                 # Extend cons_len into the walk direction from the seed
-                # anchor, FLANK bp buffer on the other side.
+                # anchor, FLANK bp buffer on the other side.  The anchor is
+                # the step-1 hit itself (review 2026-12-06: the grown group
+                # extent counted the walked part twice and made loci of tens
+                # of kb).
                 # 5prime walk on + strand: LINE is to the LEFT of seed
                 # 5prime walk on - strand: LINE is to the RIGHT of seed
                 if walking_5prime:
                     if g['strand'] == '+':
-                        s = max(0, g['min_start'] - cons_len - FLANK)
-                        e = min(clen, g['max_end'] + FLANK)
+                        s = max(0, g['a_start'] - cons_len - FLANK)
+                        e = min(clen, g['a_end'] + FLANK)
                     else:
-                        s = max(0, g['min_start'] - FLANK)
-                        e = min(clen, g['max_end'] + cons_len + FLANK)
+                        s = max(0, g['a_start'] - FLANK)
+                        e = min(clen, g['a_end'] + cons_len + FLANK)
                 else:  # 3prime
                     if g['strand'] == '+':
-                        s = max(0, g['min_start'] - FLANK)
-                        e = min(clen, g['max_end'] + cons_len + FLANK)
+                        s = max(0, g['a_start'] - FLANK)
+                        e = min(clen, g['a_end'] + cons_len + FLANK)
                     else:
-                        s = max(0, g['min_start'] - cons_len - FLANK)
-                        e = min(clen, g['max_end'] + FLANK)
+                        s = max(0, g['a_start'] - cons_len - FLANK)
+                        e = min(clen, g['a_end'] + FLANK)
                 name = f"locus{i}_{g['chrom']}({s}-{e})"
                 fh.write(f"{g['chrom']}\t{s}\t{e}\t{name}\t0\t{g['strand']}\n")
 
@@ -977,8 +1077,7 @@ def export_spanning_evidence(finished, run_outdir, walk_genome, walk_csizes,
 
         print(f"  Spanning [{lbl}]: MAFFT aligning "
               f"{len(loci_entries)} loci + consensus ...")
-        run(f"mafft --thread {args.threads} --localpair --maxiterate 1000 "
-            f"--ep 0.123 --nuc --reorder --quiet {to_align} > {aligned}")
+        mafft_loci(to_align, aligned, args)
 
         print(f"  Spanning [{lbl}]: alignment → {aligned}")
         results[lbl] = (len(loci_entries), aligned)
@@ -1041,8 +1140,7 @@ def export_best_loci_for_candidates(finished, spanning_results, source_genome,
             to_align,
             [(f'{tag}_consensus', acc)] + loci_entries
         )
-        run(f"mafft --thread {args.threads} --localpair --maxiterate 1000 "
-            f"--ep 0.123 --nuc --reorder --quiet {to_align} > {aligned}")
+        mafft_loci(to_align, aligned, args)
 
         print(f"  Best loci [{lbl}]: {n_loci} loci from spanning evidence")
         print(f"  Best loci [{lbl}]: alignment → {aligned}")
@@ -1165,9 +1263,15 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
             print()
 
         # ── export spanning genomic evidence ────────────────────────────
-        spanning_results = export_spanning_evidence(
-            finished, run_outdir, walk_genome, walk_csizes, args, walking_5prime
-        )
+        try:
+            spanning_results = export_spanning_evidence(
+                finished, run_outdir, walk_genome, walk_csizes, args,
+                walking_5prime
+            )
+        except RuntimeError as exc:
+            print(f"  WARNING: spanning evidence failed ({str(exc)[:120]}); "
+                  f"the walk result is still written")
+            spanning_results = {}
 
         cand_path = os.path.join(run_outdir, 'LINE_candidates.fa')
         ext_path = os.path.join(run_outdir, 'LINE_extensions.fa')
@@ -1191,9 +1295,13 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
             (b or 'main'): dict(length=len(a), ext_length=len(e), reason=r)
             for a, e, b, r in finished
         }
-        log['best_loci'] = export_best_loci_for_candidates(
-            finished, spanning_results, source_genome, run_outdir, args
-        )
+        try:
+            log['best_loci'] = export_best_loci_for_candidates(
+                finished, spanning_results, source_genome, run_outdir, args
+            )
+        except RuntimeError as exc:
+            print(f"  WARNING: best-loci alignment failed ({str(exc)[:120]})")
+            log['best_loci'] = dict(status='failed')
 
         log_path = os.path.join(run_outdir, 'walk_log.json')
         with open(log_path, 'w') as fh:
@@ -1226,6 +1334,15 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
 def main():
     ap = argparse.ArgumentParser(
         description='LINE_walker — reconstruct full LINE from SINE tail seed')
+    ap.add_argument('--mafft-threads', type=int, default=1,
+                    help='Threads for MAFFT (default 1). MAFFT --localpair with more than one thread '
+                         'gives a different alignment on each run, so the walk is not reproducible.')
+    ap.add_argument('--rank-score', choices=('identity_x_length', 'bitscore'),
+                    default='identity_x_length',
+                    help='Score used to rank hits and cut the clustering pool. '
+                         'identity_x_length (default) is reproducible; '
+                         'the sear bitscore changes by 1-3 %% between runs '
+                         '(ssearch36 -z 11 clock seed).')
 
     ap.add_argument('-s', '--seed', required=True,
                     help='Seed FASTA (SINE tail or LINE fragment)')
@@ -1245,8 +1362,11 @@ def main():
     g = ap.add_argument_group('search tuning')
     g.add_argument('--steps',       type=int,   default=30,
                    help='Max walking steps (default: 30)')
-    g.add_argument('--search-hits', type=int,   default=50,
-                   help='sear: stop after N hits (default: 50)')
+    g.add_argument('--search-hits', type=int,   default=200,
+                   help='sear: stop after N hits (default: 200). sear -s keeps '
+                        'the FIRST N hits in bank order, not the best N '
+                        '(sear audit 2026-10), so N must exceed the number of '
+                        'copies wanted; hits are then ranked by bitscore here.')
     g.add_argument('--top-hits',    type=int,   default=20,
                    help='Keep N best hits by bitscore for reporting and '
                         'inspection (default: 20)')
@@ -1263,6 +1383,14 @@ def main():
     g.add_argument('--min-bitscore-frac', type=float, default=0.90,
                    help='Keep hits with bitscore at least top_bitscore × F '
                         'for clustering pool selection (default: 0.90)')
+    g.add_argument('--min-bitscore-floor', type=float, default=0.5,
+                   help='Lowest bitscore fraction the clustering pool may be '
+                        'widened to when fewer than --branch-min hits pass '
+                        '--min-bitscore-frac (default: 0.5)')
+    g.add_argument('--min-agree', type=float, default=0.6,
+                   help='End-of-element test: the extension is cut at the '
+                        'first 20-column window whose mean top-base fraction '
+                        'is below this (default: 0.6; 0 = off, old behaviour)')
     g.add_argument('--flank',       type=int,   default=150,
                    help='Flank extraction size in bp (default: 150)')
     g.add_argument('--anchor-overlap', type=int, default=60,
@@ -1324,6 +1452,8 @@ def main():
                    help='Threads for mafft / sear (default: 4)')
 
     args = ap.parse_args()
+    global RANK_SCORE
+    RANK_SCORE = args.rank_score
 
     # ── setup ─────────────────────────────────────────────────────────
     genome = os.path.abspath(args.genome)
