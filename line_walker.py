@@ -1455,6 +1455,19 @@ def main():
     global RANK_SCORE
     RANK_SCORE = args.rank_score
 
+    # Review 2026-12-14: stdout was block-buffered when not a terminal (batch
+    # job logs stayed empty for 45 min), and a missing tool (vsearch is not in
+    # the SINEderella image) only failed at the first step.
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+        sys.stderr.reconfigure(line_buffering=True)
+    except AttributeError:
+        pass
+    missing = [t for t in ('sear', 'samtools', 'bedtools', 'mafft', 'vsearch')
+               if shutil.which(t) is None]
+    if missing:
+        sys.exit("Required tool(s) not on PATH: " + ', '.join(missing))
+
     # ── setup ─────────────────────────────────────────────────────────
     genome = os.path.abspath(args.genome)
     args.outdir = os.path.abspath(args.outdir)
