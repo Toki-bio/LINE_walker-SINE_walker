@@ -300,7 +300,16 @@ Options added 2026-12-14 (tested on synthetic genomes with planted LINEs and on 
                        At a support collapse keep the part of the last
                        extension that still looks like the family (default
                        on; --collapse-trim-drop, default 0.15) or drop the
-                       whole last step.
+                       whole last step. With --consensus-from cluster the trim
+                       follows the loci that carried the previous step.
+  --shared-flank-min-agree F
+                       When the flanks of the loci that carried the walk form
+                       no cluster, agree less than F and still give a
+                       consensus piece of >=30 bp, keep that piece and end the
+                       branch (stop=no_shared_flank) instead of a fresh genome
+                       search, which can pick up loci that match only the
+                       newest end. Shorter pieces still re-search: that is how
+                       the walk passes 5'-truncated copies. Default 0.70; 0 = off.
   --variant-select size|order
                        When a fork exceeds --max-variants keep the largest
                        clusters (size, default) or the first in cluster-file
