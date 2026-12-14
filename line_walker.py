@@ -225,6 +225,9 @@ def member_agreement(aligned_entries, member_names):
 # Review 2026-12-14 (Q3): column profile of the last step's alignment, anchor
 # side first: label -> [(base, top-base fraction over ALL aligned flanks)].
 LAST_COLS = {}
+# The named alignment behind each label (all aligned flanks), so the collapse
+# trim can profile only the loci that carried the previous step.
+LAST_ALN = {}
 
 
 def column_profile(rows, direction, min_depth=2):
@@ -270,13 +273,14 @@ def consensus_with_meta(aligned_seqs, args, stats, label, members, aligned_n,
 
 
 def trim_to_family(label, direction, anchor_overlap, baseline, drop, win=20,
-                   min_len=30):
+                   min_len=30, cols=None):
     """Q3: the part of the collapsing step's extension that still looks like
     the family: walking outward from the anchor, keep the plurality bases
     while the windowed pool-wide agreement stays within `drop` of the
     previous step's pool agreement (`baseline`).  Returns the extension in
     reading order, or '' when less than min_len bp survive."""
-    cols = LAST_COLS.get(label) or []
+    if cols is None:
+        cols = LAST_COLS.get(label) or []
     cols = cols[anchor_overlap:]          # the re-used anchor comes first
     if len(cols) < win:
         return ''
@@ -798,6 +802,8 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
                                    member_agreement(aligned,
                                                     [n for n, _ in members]),
                                    pool_seqs=[s for _, s in (full_aln or aligned)])
+        LAST_ALN[label] = full_aln or aligned
+        stats['ext_meta'][label]['member_names'] = [n for n, _ in members]
         cons = trim_anchor_overlap(cons, args.direction, args.anchor_overlap)
         if len(cons) < 30:
             print(f"  [{tag}] extended cluster {label}: consensus only "
@@ -836,6 +842,7 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
 
     stats = dict(step=step_num, branch=branch, tag=tag)
     LAST_COLS.clear()
+    LAST_ALN.clear()
     fell_back_from_extended = False
 
     if (args.try_extended_first
@@ -1050,6 +1057,8 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
                                    member_agreement(aligned,
                                                     [n for n, _ in members]),
                                    pool_seqs=[s for _, s in (full_aln or aligned)])
+        LAST_ALN[label] = full_aln or aligned
+        stats['ext_meta'][label]['member_names'] = [n for n, _ in members]
         cons = trim_anchor_overlap(cons, args.direction, args.anchor_overlap)
 
         if len(cons) < 30:
@@ -1417,6 +1426,7 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
                     st.get('path')):
                 m = st.get('ext_meta', {}).get(exts[0][1], {})
                 mem, ag = m.get('members'), m.get('member_agree')
+                names = m.get('member_names')
                 pool = m.get('pool_agree')
                 if mem is not None and ag is not None:
                     if len(hist) >= 1:
@@ -1433,11 +1443,37 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
                                 step=step, status='support_collapse',
                                 members=mem, prev_members=prev_mem,
                                 member_agree=ag, baseline_member_agree=base)
-                            if args.collapse_trim and hist[-1][2] is not None:
-                                keep = trim_to_family(
-                                    exts[0][1], args.direction,
-                                    args.anchor_overlap, hist[-1][2],
-                                    args.collapse_trim_drop)
+                            keep = None
+                            if args.collapse_trim:
+                                # With --consensus-from cluster the pool holds
+                                # many truncated copies, so pool agreement is
+                                # low even inside the element and the pool
+                                # profile never drops: profile the loci that
+                                # carried the previous step instead, against
+                                # their own agreement.
+                                carr = None
+                                prevn = (set(hist[-1][3]) if len(hist[-1]) > 3
+                                         and hist[-1][3] else set())
+                                if args.consensus_from == 'cluster' and prevn:
+                                    rows = [sq for n, sq in
+                                            LAST_ALN.get(exts[0][1], [])
+                                            if n in prevn]
+                                    if len(rows) >= args.branch_min:
+                                        carr = column_profile(rows,
+                                                              args.direction)
+                                if carr is not None:
+                                    keep = trim_to_family(
+                                        exts[0][1], args.direction,
+                                        args.anchor_overlap, hist[-1][1],
+                                        args.collapse_trim_drop, cols=carr)
+                                    stop_detail[bp or 'main']['trim_reference'] = (
+                                        f'{len(rows)} carriers of the previous step')
+                                elif hist[-1][2] is not None:
+                                    keep = trim_to_family(
+                                        exts[0][1], args.direction,
+                                        args.anchor_overlap, hist[-1][2],
+                                        args.collapse_trim_drop)
+                            if keep is not None:
                                 stop_detail[bp or 'main']['trimmed_bp'] = len(keep)
                                 if keep:
                                     print(f"  [branch {bp or 'main'}] "
@@ -1449,7 +1485,7 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
                                         acc, ext = acc + keep, ext + keep
                             finished.append((acc, ext, bp, 'support_collapse'))
                             continue
-                    new_hist = hist + [(mem, ag, pool)]
+                    new_hist = hist + [(mem, ag, pool, names)]
 
             if len(exts) == 1:
                 if walking_5prime:
