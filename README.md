@@ -290,3 +290,18 @@ SINE_walker (bidirectional):
 ```
 
 Each arm maintains its own accumulated **hit pool** across all steps. When an arm stops, the pool's top-N hits are aligned against the current reconstruction as a fallback inspection output.
+
+Options added 2026-12-14 (tested on synthetic genomes with planted LINEs and on human L1):
+  --consensus-from cluster|all
+                       With exactly one qualifying cluster: consensus from that
+                       cluster's members (cluster, default) or from all aligned
+                       flanks (all, old behaviour).
+  --collapse-trim / --no-collapse-trim
+                       At a support collapse keep the part of the last
+                       extension that still looks like the family (default
+                       on; --collapse-trim-drop, default 0.15) or drop the
+                       whole last step.
+  --variant-select size|order
+                       When a fork exceeds --max-variants keep the largest
+                       clusters (size, default) or the first in cluster-file
+                       order (order, old behaviour).
