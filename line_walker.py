@@ -222,17 +222,77 @@ def member_agreement(aligned_entries, member_names):
     return round(tot / cols, 3) if cols else None
 
 
+# Review 2026-12-14 (Q3): column profile of the last step's alignment, anchor
+# side first: label -> [(base, top-base fraction over ALL aligned flanks)].
+LAST_COLS = {}
+
+
+def column_profile(rows, direction, min_depth=2):
+    """[(consensus base, agreement)] for the kept columns, anchor side first."""
+    out = []
+    if not rows:
+        return out
+    for i in range(max(len(r) for r in rows)):
+        counts, gaps = {}, 0
+        for r in rows:
+            b = r[i].upper() if i < len(r) else '-'
+            if b in 'ACGT':
+                counts[b] = counts.get(b, 0) + 1
+            else:
+                gaps += 1
+        tot = sum(counts.values())
+        if tot >= min_depth and tot > gaps:
+            top = max(counts, key=counts.get)
+            out.append((top, counts[top] / tot))
+    if direction in ('5prime', 'upstream', 'left'):
+        out = out[::-1]
+    return out
+
+
 def consensus_with_meta(aligned_seqs, args, stats, label, members, aligned_n,
-                        member_agree=None):
-    """majority_consensus + a record of how much evidence stood behind it."""
+                        member_agree=None, pool_seqs=None):
+    """majority_consensus + a record of how much evidence stood behind it.
+    pool_seqs: all aligned flanks (default aligned_seqs), for the pool-wide
+    column profile used by --collapse-trim."""
     ci = {}
     cons = majority_consensus(aligned_seqs, direction=args.direction,
                               min_agree=args.min_agree, info=ci)
+    cols = column_profile(pool_seqs if pool_seqs is not None else aligned_seqs,
+                          args.direction)
+    LAST_COLS[label] = cols
     stats.setdefault('ext_meta', {})[label] = dict(
         members=members, aligned_flanks=aligned_n,
         mean_agree=ci.get('mean_agree'), member_agree=member_agree,
+        pool_agree=(round(sum(a for _, a in cols) / len(cols), 3)
+                    if cols else None),
         cons_len_before_anchor_trim=len(cons))
     return cons
+
+
+def trim_to_family(label, direction, anchor_overlap, baseline, drop, win=20,
+                   min_len=30):
+    """Q3: the part of the collapsing step's extension that still looks like
+    the family: walking outward from the anchor, keep the plurality bases
+    while the windowed pool-wide agreement stays within `drop` of the
+    previous step's pool agreement (`baseline`).  Returns the extension in
+    reading order, or '' when less than min_len bp survive."""
+    cols = LAST_COLS.get(label) or []
+    cols = cols[anchor_overlap:]          # the re-used anchor comes first
+    if len(cols) < win:
+        return ''
+    thr = baseline - drop
+    run = sum(a for _, a in cols[:win])
+    cut = len(cols)
+    for i in range(len(cols) - win + 1):
+        if i > 0:
+            run += cols[i + win - 1][1] - cols[i - 1][1]
+        if run / win < thr:
+            cut = i
+            break
+    keep = ''.join(b for b, _ in cols[:cut])
+    if len(keep) < min_len:
+        return ''
+    return keep[::-1] if direction in ('5prime', 'upstream', 'left') else keep
 
 
 def trim_anchor_overlap(consensus, direction, anchor_overlap, min_extension=30):
@@ -700,8 +760,13 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
 
         write_multi_fasta(cfa, members)
 
+        full_aln = None
         if len(qualifying) == 1 and os.path.exists(ext_aligned_fa):
             aligned = read_multi_fasta(ext_aligned_fa)
+            full_aln = aligned
+            if args.consensus_from == 'cluster':
+                names = {n for n, _ in members}
+                aligned = [(n, sq) for n, sq in aligned if n in names]
         elif len(members) > 1:
             try:
                 run(f"mafft --thread {args.mafft_threads} --localpair "
@@ -716,7 +781,8 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
         cons = consensus_with_meta([s for _, s in aligned], args, stats,
                                    label, len(members), len(aligned),
                                    member_agreement(aligned,
-                                                    [n for n, _ in members]))
+                                                    [n for n, _ in members]),
+                                   pool_seqs=[s for _, s in (full_aln or aligned)])
         cons = trim_anchor_overlap(cons, args.direction, args.anchor_overlap)
         if len(cons) < 30:
             print(f"  [{tag}] extended cluster {label}: consensus only "
@@ -754,6 +820,7 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
     shutil.copy(query_fa, os.path.join(sd, 'query.fa'))
 
     stats = dict(step=step_num, branch=branch, tag=tag)
+    LAST_COLS.clear()
     fell_back_from_extended = False
 
     if (args.try_extended_first
@@ -947,9 +1014,14 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
 
         write_multi_fasta(cfa, members)
 
+        full_aln = None
         if len(qualifying) == 1 and os.path.exists(aligned_fa):
             # Reuse the full MAFFT alignment already computed in step 4
             aligned = read_multi_fasta(aligned_fa)
+            full_aln = aligned
+            if args.consensus_from == 'cluster':
+                names = {n for n, _ in members}
+                aligned = [(n, sq) for n, sq in aligned if n in names]
         elif len(members) > 1:
             run(f"mafft --thread {args.mafft_threads} --localpair "
                 f"--maxiterate 1000 --ep 0.123 --nuc --reorder --quiet "
@@ -961,7 +1033,8 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
         cons = consensus_with_meta([s for _, s in aligned], args, stats,
                                    label, len(members), len(aligned),
                                    member_agreement(aligned,
-                                                    [n for n, _ in members]))
+                                                    [n for n, _ in members]),
+                                   pool_seqs=[s for _, s in (full_aln or aligned)])
         cons = trim_anchor_overlap(cons, args.direction, args.anchor_overlap)
 
         if len(cons) < 30:
@@ -1302,6 +1375,10 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
             if len(exts) > 1:
                 slots = max(1, args.max_variants - active_branches)
                 if slots < len(exts):
+                    if args.variant_select == 'size':
+                        msz = st.get('ext_meta', {})
+                        exts = sorted(exts, key=lambda e: -(msz.get(e[1], {})
+                                      .get('members') or 0))
                     exts = exts[:slots]
                     print(f"  [branch cap] keeping {slots} of original "
                           f"clusters (--max-variants {args.max_variants})")
@@ -1311,9 +1388,10 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
                     st.get('path')):
                 m = st.get('ext_meta', {}).get(exts[0][1], {})
                 mem, ag = m.get('members'), m.get('member_agree')
+                pool = m.get('pool_agree')
                 if mem is not None and ag is not None:
                     if len(hist) >= 1:
-                        base = sorted(a for _, a in hist)[len(hist) // 2]
+                        base = sorted(h[1] for h in hist)[len(hist) // 2]
                         prev_mem = hist[-1][0]
                         if (mem <= args.collapse_frac * prev_mem
                                 and ag - base >= args.collapse_agree_jump):
@@ -1326,9 +1404,23 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
                                 step=step, status='support_collapse',
                                 members=mem, prev_members=prev_mem,
                                 member_agree=ag, baseline_member_agree=base)
+                            if args.collapse_trim and hist[-1][2] is not None:
+                                keep = trim_to_family(
+                                    exts[0][1], args.direction,
+                                    args.anchor_overlap, hist[-1][2],
+                                    args.collapse_trim_drop)
+                                stop_detail[bp or 'main']['trimmed_bp'] = len(keep)
+                                if keep:
+                                    print(f"  [branch {bp or 'main'}] "
+                                          f"collapse trim keeps {len(keep)} bp "
+                                          f"of the last extension")
+                                    if walking_5prime:
+                                        acc, ext = keep + acc, keep + ext
+                                    else:
+                                        acc, ext = acc + keep, ext + keep
                             finished.append((acc, ext, bp, 'support_collapse'))
                             continue
-                    new_hist = hist + [(mem, ag)]
+                    new_hist = hist + [(mem, ag, pool)]
 
             if len(exts) == 1:
                 if walking_5prime:
@@ -1548,6 +1640,32 @@ def main():
                    help='Max LINE variants (branches) to pursue '
                         '(default: 3). Extra clusters are discarded '
                         'by ascending member count.')
+
+    g = ap.add_argument_group('review 2 options')
+    g.add_argument('--consensus-from', choices=('all', 'cluster'),
+                   default='cluster',
+                   help='When exactly one cluster qualifies, build the '
+                        'consensus from that cluster\'s members (cluster, '
+                        'default) or from all aligned flanks (all, the old '
+                        'behaviour)')
+    g.add_argument('--collapse-trim', dest='collapse_trim',
+                   action='store_true', default=True,
+                   help='At a support collapse keep the part of the last '
+                        'extension that still looks like the family instead '
+                        'of dropping the whole step (default on)')
+    g.add_argument('--no-collapse-trim', dest='collapse_trim',
+                   action='store_false',
+                   help='At a support collapse drop the whole last step '
+                        '(behaviour before --collapse-trim)')
+    g.add_argument('--collapse-trim-drop', type=float, default=0.15,
+                   help='--collapse-trim: pool agreement may fall this far '
+                        'below the previous step before the extension is cut '
+                        '(default 0.15)')
+    g.add_argument('--variant-select', choices=('size', 'order'),
+                   default='size',
+                   help='When a fork exceeds --max-variants keep the largest '
+                        'clusters (size, README behaviour) or the first in '
+                        'cluster-file order (order, old behaviour)')
 
     g = ap.add_argument_group('support collapse (leaving the repeat)')
     g.add_argument('--no-collapse-stop', dest='collapse_stop',
