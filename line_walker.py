@@ -129,7 +129,7 @@ def load_chrom_sizes(fai_path):
 
 
 def majority_consensus(aligned_seqs, min_depth=2, direction=None,
-                       min_agree=0.0, win=20):
+                       min_agree=0.0, win=20, info=None):
     """Majority-rule consensus from aligned sequence strings.
 
     Positions where gaps outnumber bases are skipped (natural trimming).
@@ -164,6 +164,9 @@ def majority_consensus(aligned_seqs, min_depth=2, direction=None,
             cons.append(top)
             agree.append(counts[top] / total)
     if direction is None or min_agree <= 0 or not cons:
+        if info is not None:
+            info['mean_agree'] = (round(sum(agree) / len(agree), 3)
+                                  if agree else None)
         return ''.join(cons)
     outward_start = direction in ('5prime', 'upstream', 'left')
     if outward_start:
@@ -183,9 +186,32 @@ def majority_consensus(aligned_seqs, min_depth=2, direction=None,
         if sum(agree) / len(agree) < min_agree:
             cut = 0
     cons = cons[:cut]
+    agree = agree[:cut]
+    if info is not None:
+        # per-step evidence for walk_log.json: mean top-base fraction of the
+        # kept consensus columns (1.0 = all aligned flanks identical)
+        info['mean_agree'] = (round(sum(agree) / len(agree), 3)
+                              if agree else None)
     if outward_start:
         cons = cons[::-1]
     return ''.join(cons)
+
+
+# Review 2026-12-14: the stats of the last walk step, read by the walk loop to
+# write per-step support into walk_log.json (every walk_step return passes
+# through _dump_stats).
+LAST_STATS = {}
+
+
+def consensus_with_meta(aligned_seqs, args, stats, label, members, aligned_n):
+    """majority_consensus + a record of how much evidence stood behind it."""
+    ci = {}
+    cons = majority_consensus(aligned_seqs, direction=args.direction,
+                              min_agree=args.min_agree, info=ci)
+    stats.setdefault('ext_meta', {})[label] = dict(
+        members=members, aligned_flanks=aligned_n,
+        mean_agree=ci.get('mean_agree'), cons_len_before_anchor_trim=len(cons))
+    return cons
 
 
 def trim_anchor_overlap(consensus, direction, anchor_overlap, min_extension=30):
@@ -520,12 +546,14 @@ def write_flank_bed(hits, direction, flank_size, csizes, out_path,
 # ═══════════════════════════════════════════════════════════════════════
 
 def _dump_stats(stats, step_dir):
+    global LAST_STATS
+    LAST_STATS = stats
     with open(os.path.join(step_dir, 'stats.json'), 'w') as fh:
         json.dump(stats, fh, indent=2)
 
 
 def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
-                         csizes, ext_offset=0):
+                         csizes, ext_offset=0, stats=None):
     """Attempt extended flank extraction from previous step's sear hits.
 
     Uses the same genomic hit locations discovered in the prior step but
@@ -534,6 +562,8 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
 
     Returns (extensions, hits_bed7) or ([], None) if failed.
     """
+    if stats is None:
+        stats = {}
     try:
         all_hits = parse_bed7(prev_hits_bed)
     except Exception:
@@ -603,6 +633,11 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
         cluster_members_all.append(members)
         if len(members) >= args.branch_min:
             qualifying.append(members)
+    stats['path'] = 'extended'
+    stats['loci_in_pool'] = len(selected_hits)
+    stats['flanks'] = len(seqs)
+    stats['cluster_sizes'] = sorted((len(m) for m in cluster_members_all),
+                                    reverse=True)
 
     if not qualifying:
         largest = max(cluster_members_all, key=len) if cluster_members_all else []
@@ -612,9 +647,9 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
                   f"rescue largest cluster ({len(largest)} seqs)")
         elif os.path.exists(ext_aligned_fa):
             aligned = read_multi_fasta(ext_aligned_fa)
-            cons = majority_consensus([s for _, s in aligned],
-                                  direction=args.direction,
-                                  min_agree=args.min_agree)
+            cons = consensus_with_meta([s for _, s in aligned], args, stats,
+                                       'A', len(aligned), len(aligned))
+            stats['path'] = 'extended_alignment_fallback'
             cons = trim_anchor_overlap(cons, args.direction,
                                        args.anchor_overlap)
             if len(cons) >= 30:
@@ -657,9 +692,8 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
         else:
             aligned = members
 
-        cons = majority_consensus([s for _, s in aligned],
-                                  direction=args.direction,
-                                  min_agree=args.min_agree)
+        cons = consensus_with_meta([s for _, s in aligned], args, stats,
+                                   label, len(members), len(aligned))
         cons = trim_anchor_overlap(cons, args.direction, args.anchor_overlap)
         if len(cons) < 30:
             print(f"  [{tag}] extended cluster {label}: consensus only "
@@ -707,7 +741,7 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
               f"offset={ext_offset}) ...")
         ext_exts, ext_hits_bed = _try_extended_flanks(
             step_num, tag, prev_hits_bed, genome, sd, args, csizes,
-            ext_offset=ext_offset
+            ext_offset=ext_offset, stats=stats
         )
         if ext_exts:
             stats['status'] = 'extended_from_prev_hits'
@@ -719,6 +753,8 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
             _dump_stats(stats, sd)
             return ext_exts, ext_hits_bed, True
         fell_back_from_extended = True
+        for k in ('ext_meta', 'path', 'loci_in_pool', 'flanks', 'cluster_sizes'):
+            stats.pop(k, None)
         print(f"  [{tag}] extended extraction failed — falling back to sear")
 
     # 1 ── sear search ─────────────────────────────────────────────────
@@ -828,6 +864,8 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
         if len(members) >= args.branch_min:
             qualifying.append(members)
 
+    stats['path'] = 'sear'
+    stats['loci_in_pool'] = len(cluster_hits)
     stats['clusters_total']      = len(cluster_files)
     stats['clusters_qualifying'] = len(qualifying)
     stats['cluster_sizes'] = [
@@ -848,9 +886,9 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
                   f"rescue largest cluster ({len(largest)} seqs)")
         elif os.path.exists(aligned_fa):
             aln_entries = read_multi_fasta(aligned_fa)
-            aln_cons = majority_consensus([s for _, s in aln_entries],
-                                          direction=args.direction,
-                                          min_agree=args.min_agree)
+            aln_cons = consensus_with_meta([s for _, s in aln_entries], args,
+                                           stats, 'A', len(aln_entries),
+                                           len(aln_entries))
             aln_cons = trim_anchor_overlap(aln_cons, args.direction,
                                            args.anchor_overlap)
             if len(aln_cons) >= 30:
@@ -897,9 +935,8 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
         else:
             aligned = members
 
-        cons = majority_consensus([s for _, s in aligned],
-                                  direction=args.direction,
-                                  min_agree=args.min_agree)
+        cons = consensus_with_meta([s for _, s in aligned], args, stats,
+                                   label, len(members), len(aligned))
         cons = trim_anchor_overlap(cons, args.direction, args.anchor_overlap)
 
         if len(cons) < 30:
@@ -1197,6 +1234,8 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
 
         queue = [(seed_seq, '', '', 1, None, 0)]
         finished = []
+        step_log = {}      # branch -> per-step evidence (walk_log.json 'steps')
+        stop_detail = {}   # branch -> {step, status} of the step that stopped it
 
         while queue:
             acc, ext, bp, step, prev_hits_bed, ext_offset = queue.pop(0)
@@ -1218,7 +1257,19 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
                 walk_csizes, bp, prev_hits_bed, ext_offset=ext_offset)
             os.remove(qfa)
 
+            st = dict(LAST_STATS)
+            step_log.setdefault(bp or 'main', []).append(dict(
+                step=step, status=st.get('status'), path=st.get('path'),
+                loci_in_pool=st.get('loci_in_pool'),
+                flanks=st.get('flanks'),
+                cluster_sizes=st.get('cluster_sizes'),
+                extensions=[dict(label=l, length=len(sq),
+                                 **st.get('ext_meta', {}).get(l, {}))
+                            for sq, l in exts]))
+
             if not exts:
+                stop_detail[(bp or 'main')] = dict(
+                    step=step, status=st.get('status', 'unknown'))
                 finished.append((acc, ext, bp, 'stopped'))
                 continue
 
@@ -1292,7 +1343,9 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
                         fe.write(ext[i:i + 80] + '\n')
 
         log['branches'] = {
-            (b or 'main'): dict(length=len(a), ext_length=len(e), reason=r)
+            (b or 'main'): dict(length=len(a), ext_length=len(e), reason=r,
+                                stop=stop_detail.get(b or 'main'),
+                                steps=step_log.get(b or 'main', []))
             for a, e, b, r in finished
         }
         try:
