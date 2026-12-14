@@ -733,19 +733,22 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
             stats['path'] = 'extended_alignment_fallback'
             cons = trim_anchor_overlap(cons, args.direction,
                                        args.anchor_overlap)
-            pa = stats.get('ext_meta', {}).get('A', {}).get('pool_agree')
-            sfa = getattr(args, 'shared_flank_min_agree', 0)
-            if sfa > 0 and pa is not None and pa < sfa:
-                # The flanks of the loci that carried the walk share no
-                # sequence: the element ends here. Keep this last piece and
-                # end the branch; a fresh genome search would pick up
-                # unrelated loci that happen to match the newest end.
-                stats['end_of_shared_flank'] = True
-                stats['end_pool_agree'] = pa
-                print(f"  [{tag}] extended: no clusters ≥{args.branch_min}, "
-                      f"flank agreement {pa} < {sfa}"
-                      f" — end of the element")
             if len(cons) >= 30:
+                pa = stats.get('ext_meta', {}).get('A', {}).get('pool_agree')
+                sfa = getattr(args, 'shared_flank_min_agree', 0)
+                if sfa > 0 and pa is not None and pa < sfa:
+                    # The flanks of the loci that carried the walk form no
+                    # cluster and barely agree, yet still give a consensus
+                    # piece: that piece is the last of the element. Keep it
+                    # and end the branch; a fresh genome search from here
+                    # picks up loci that match only the newest end.
+                    # (A piece under 30 bp still falls back to sear: that
+                    # is how the walk passes 5'-truncated copies.)
+                    stats['end_of_shared_flank'] = True
+                    stats['end_pool_agree'] = pa
+                    print(f"  [{tag}] extended: no clusters ≥{args.branch_min}, "
+                          f"flank agreement {pa} < {sfa} — last piece, "
+                          f"end of the element")
                 ext_hits_bed = os.path.join(ext_sd, 'extended_hits.bed')
                 write_bed7(selected_hits, ext_hits_bed)
                 ccons = os.path.join(ext_sd, 'consensus_aln.fa')
@@ -755,8 +758,6 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
                 return [(cons, 'A')], ext_hits_bed
             print(f"  [{tag}] extended: alignment fallback too short "
                   f"({len(cons)} bp) — skip")
-            if stats.get('end_of_shared_flank'):
-                return [], 'END'
             return [], None
         else:
             print(f"  [{tag}] extended: no clusters ≥{args.branch_min} — stop")
@@ -847,10 +848,6 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
             step_num, tag, prev_hits_bed, genome, sd, args, csizes,
             ext_offset=ext_offset, stats=stats
         )
-        if ext_hits_bed == 'END':
-            stats['status'] = 'no_shared_flank'
-            _dump_stats(stats, sd)
-            return [], None, True
         if ext_exts:
             stats['status'] = 'extended_from_prev_hits'
             stats['extended_flank_size'] = args.extended_flank
@@ -1702,11 +1699,13 @@ def main():
     g = ap.add_argument_group('end of shared flank')
     g.add_argument('--shared-flank-min-agree', type=float, default=0.70,
                    help='When the extended flanks of the loci that carried '
-                        'the walk form no cluster of --branch-min and their '
+                        'the walk form no cluster of --branch-min, their '
                         'alignment agrees less than this (mean column '
-                        'agreement), keep that last piece and end the branch '
-                        'instead of a fresh genome search. 0 = off '
-                        '(default 0.70)')
+                        'agreement) and still gives a consensus piece of '
+                        '>=30 bp, keep that piece and end the branch instead '
+                        'of a fresh genome search. A shorter piece still '
+                        'falls back to the genome search, which carries the '
+                        'walk past 5\'-truncated copies. 0 = off (default 0.70)')
     g = ap.add_argument_group('support collapse (leaving the repeat)')
     g.add_argument('--no-collapse-stop', dest='collapse_stop',
                    action='store_false', default=True,
