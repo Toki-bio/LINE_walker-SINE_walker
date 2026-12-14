@@ -203,14 +203,35 @@ def majority_consensus(aligned_seqs, min_depth=2, direction=None,
 LAST_STATS = {}
 
 
-def consensus_with_meta(aligned_seqs, args, stats, label, members, aligned_n):
+def member_agreement(aligned_entries, member_names):
+    """Mean top-base fraction over the alignment columns of the cluster
+    members only (columns with bases in at least half of them).  Unlike the
+    consensus agreement it does not mix in flanks of loci that have already
+    run past the end of their copy."""
+    names = set(member_names)
+    rows = [sq.upper() for n, sq in aligned_entries if n in names]
+    if len(rows) < 2:
+        return None
+    need = max(2, len(rows) // 2)
+    tot, cols = 0.0, 0
+    for c in range(max(len(r) for r in rows)):
+        col = [r[c] for r in rows if c < len(r) and r[c] in 'ACGT']
+        if len(col) >= need:
+            tot += max(col.count(b) for b in 'ACGT') / len(col)
+            cols += 1
+    return round(tot / cols, 3) if cols else None
+
+
+def consensus_with_meta(aligned_seqs, args, stats, label, members, aligned_n,
+                        member_agree=None):
     """majority_consensus + a record of how much evidence stood behind it."""
     ci = {}
     cons = majority_consensus(aligned_seqs, direction=args.direction,
                               min_agree=args.min_agree, info=ci)
     stats.setdefault('ext_meta', {})[label] = dict(
         members=members, aligned_flanks=aligned_n,
-        mean_agree=ci.get('mean_agree'), cons_len_before_anchor_trim=len(cons))
+        mean_agree=ci.get('mean_agree'), member_agree=member_agree,
+        cons_len_before_anchor_trim=len(cons))
     return cons
 
 
@@ -693,7 +714,9 @@ def _try_extended_flanks(step_num, tag, prev_hits_bed, genome, sd, args,
             aligned = members
 
         cons = consensus_with_meta([s for _, s in aligned], args, stats,
-                                   label, len(members), len(aligned))
+                                   label, len(members), len(aligned),
+                                   member_agreement(aligned,
+                                                    [n for n, _ in members]))
         cons = trim_anchor_overlap(cons, args.direction, args.anchor_overlap)
         if len(cons) < 30:
             print(f"  [{tag}] extended cluster {label}: consensus only "
@@ -936,7 +959,9 @@ def walk_step(step_num, query_fa, genome, outdir, sear_wd, args, csizes,
             aligned = members
 
         cons = consensus_with_meta([s for _, s in aligned], args, stats,
-                                   label, len(members), len(aligned))
+                                   label, len(members), len(aligned),
+                                   member_agreement(aligned,
+                                                    [n for n, _ in members]))
         cons = trim_anchor_overlap(cons, args.direction, args.anchor_overlap)
 
         if len(cons) < 30:
@@ -1232,13 +1257,13 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
         if bank_stats is not None:
             log['seed_hit_bank'] = bank_stats
 
-        queue = [(seed_seq, '', '', 1, None, 0)]
+        queue = [(seed_seq, '', '', 1, None, 0, [])]
         finished = []
         step_log = {}      # branch -> per-step evidence (walk_log.json 'steps')
         stop_detail = {}   # branch -> {step, status} of the step that stopped it
 
         while queue:
-            acc, ext, bp, step, prev_hits_bed, ext_offset = queue.pop(0)
+            acc, ext, bp, step, prev_hits_bed, ext_offset, hist = queue.pop(0)
 
             if step > args.steps:
                 print(f"  [branch {bp or 'main'}] max steps reached")
@@ -1281,6 +1306,30 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
                     print(f"  [branch cap] keeping {slots} of original "
                           f"clusters (--max-variants {args.max_variants})")
 
+            new_hist = hist
+            if len(exts) == 1 and args.collapse_stop and 'fallback' not in str(
+                    st.get('path')):
+                m = st.get('ext_meta', {}).get(exts[0][1], {})
+                mem, ag = m.get('members'), m.get('member_agree')
+                if mem is not None and ag is not None:
+                    if len(hist) >= 1:
+                        base = sorted(a for _, a in hist)[len(hist) // 2]
+                        prev_mem = hist[-1][0]
+                        if (mem <= args.collapse_frac * prev_mem
+                                and ag - base >= args.collapse_agree_jump):
+                            print(f"  [branch {bp or 'main'}] SUPPORT COLLAPSE "
+                                  f"at step {step}: {mem} members (was "
+                                  f"{prev_mem}), member agreement {ag} vs "
+                                  f"{base} - left the repeat; extension "
+                                  f"dropped")
+                            stop_detail[bp or 'main'] = dict(
+                                step=step, status='support_collapse',
+                                members=mem, prev_members=prev_mem,
+                                member_agree=ag, baseline_member_agree=base)
+                            finished.append((acc, ext, bp, 'support_collapse'))
+                            continue
+                    new_hist = hist + [(mem, ag)]
+
             if len(exts) == 1:
                 if walking_5prime:
                     new_acc = exts[0][0] + acc
@@ -1293,7 +1342,7 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
                 else:
                     new_offset = len(exts[0][0])
                 queue.append((new_acc, new_ext, bp, step + 1, new_hits_bed,
-                              new_offset))
+                              new_offset, new_hist))
                 print(f"  → {len(new_acc)} bp  (branch {bp or 'main'})")
             else:
                 for seq, lbl in exts:
@@ -1309,7 +1358,7 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
                     else:
                         new_offset = len(seq)
                     queue.append((new_acc, new_ext, new_bp, step + 1,
-                                  new_hits_bed, new_offset))
+                                  new_hits_bed, new_offset, list(hist)))
                     print(f"  → fork {new_bp}: {len(new_acc)} bp")
             print()
 
@@ -1499,6 +1548,20 @@ def main():
                    help='Max LINE variants (branches) to pursue '
                         '(default: 3). Extra clusters are discarded '
                         'by ascending member count.')
+
+    g = ap.add_argument_group('support collapse (leaving the repeat)')
+    g.add_argument('--no-collapse-stop', dest='collapse_stop',
+                   action='store_false', default=True,
+                   help='Disable the support-collapse stop')
+    g.add_argument('--collapse-frac', type=float, default=0.7,
+                   help='Stop when the extension cluster has fewer than this '
+                        'fraction of the previous step\'s members ... (default 0.7)')
+    g.add_argument('--collapse-agree-jump', type=float, default=0.04,
+                   help='... AND the members agree this much more with each '
+                        'other than the median of the earlier steps: copies '
+                        'of a family are as diverged from each other as '
+                        'they were at the seed; a handful of near-identical '
+                        'loci is a duplicated unique flank (default 0.04)')
 
     g = ap.add_argument_group('system')
     g.add_argument('--threads',     type=int,   default=4,
