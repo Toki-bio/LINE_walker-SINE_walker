@@ -1439,9 +1439,8 @@ def tandem_cut(acc, seed_len, direction, min_run=1000, k=11, dmin=20,
                dmax=2000, win=200, frac=0.5, step=10):
     """Rule T2 (overshoot agent 2026-12-15): walking away from the seed, find
     the first run of >= min_run bp whose sequence repeats what was already
-    walked (k-mers seen dmin-dmax bp nearer the seed). That is a tandem array,
-    not a LINE. Returns the number of bp to drop from the outer end (the
-    unit nearest the element is kept), 0 = no array."""
+    walked (k-mers seen dmin-dmax bp nearer the seed): a tandem array. Returns the number of bp to drop from the outer end (the
+    part nearest the element, at most about one unit, is kept), 0 = no array."""
     s = acc.upper() if direction == '5prime' else acc.upper()[::-1]
     n = len(s)
     if n < seed_len + min_run:
@@ -1536,7 +1535,7 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
                     stop_detail[bp or 'main'] = dict(
                         step=step - 1, status='tandem_array', dropped_bp=cut)
                     print(f"  [branch {bp or 'main'}] TANDEM ARRAY: {cut} bp "
-                          f"dropped, one unit kept, branch ends")
+                          f"dropped, at most about one unit kept, branch ends")
                     finished.append((acc, ext, bp, 'tandem_array'))
                     continue
 
@@ -1771,11 +1770,13 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
         arr = [b or 'main' for a, e, b, r in finished if r == 'tandem_array']
         if arr:
             print(f"  NOTE: branch(es) {', '.join(arr)} ran into a tandem "
-                  f"array; the product keeps one unit.")
+                  f"array and end there (at most about one unit kept).")
             print('  The array may belong to the element (as the 5\' monomers '
                   'of mouse L1) or be a satellite.')
             print('  What was cut off is in tandem_array_<branch>.fa; '
                   'it is the walk going round, not the real array length.')
+            print('  If the array may lie INSIDE the element, rerun with '
+                  '--tandem-stop 0 and compare.')
         if at_limit:
             print(f"  WARNING: branch(es) {', '.join(at_limit)} stopped only "
                   f"at the step limit (--steps {args.steps}).")

@@ -199,11 +199,14 @@ element until the `--steps` limit. The tool now does three things:
 
 - `--tandem-stop` (default 1000 bp, 0 = off): when at least that much of the
   extension repeats what was already walked, the branch ends
-  (`stop=tandem_array`), one unit is kept and the rest is saved in
-  `tandem_array_<branch>.fa`. The array can be a real part of the element
-  (mouse L1 has such 5' monomers), and a long internal tandem repeat would
-  also end the walk there, so check the notice. It does not help overshoots
-  of a few hundred bp into other sequence.
+  (`stop=tandem_array`), at most about one unit is kept and the rest is saved
+  in `tandem_array_<branch>.fa`. The array can be a real part of the element:
+  mouse L1 has such 5' monomers (tested: the whole body is kept, the number of
+  monomers is not). A LINE with a long tandem repeat INSIDE it is cut there and
+  loses everything 5' of the repeat (tested on three planted LINEs: 1.0-2.7 kb
+  lost); if the notice appears, rerun with `--tandem-stop 0` and compare.
+  The stop does not see units longer than 2 kb (for example R1 elements in
+  tandem) and does not help overshoots into non-repeated sequence.
 - A branch that stops only at the step limit (`stop=max_steps`) gives a
   **WARNING** at the end of the run, and is listed in `walk_log.json` under
   `hit_step_limit`. It is a reason to check, not proof of an overshoot; a
