@@ -1733,7 +1733,7 @@ def main():
                         'cluster-file order (order, old behaviour)')
 
     g = ap.add_argument_group('end of shared flank')
-    g.add_argument('--shared-flank-min-agree', type=float, default=0.70,
+    g.add_argument('--shared-flank-min-agree', type=float, default=0.0,
                    help='When the extended flanks of the loci that carried '
                         'the walk form no cluster of --branch-min, their '
                         'alignment agrees less than this (mean column '
@@ -1741,7 +1741,10 @@ def main():
                         '>=30 bp, keep that piece and end the branch instead '
                         'of a fresh genome search. A shorter piece still '
                         'falls back to the genome search, which carries the '
-                        'walk past 5\'-truncated copies. 0 = off (default 0.70)')
+                        'walk past 5\'-truncated copies. Experimental: 0.70 '
+                        'stopped a squamate CR1 at its true 5\' end but cut a '
+                        'human L1 773 bp short when the pool was small '
+                        '(14 loci). Default 0 = off')
     g = ap.add_argument_group('support collapse (leaving the repeat)')
     g.add_argument('--no-collapse-stop', dest='collapse_stop',
                    action='store_false', default=True,

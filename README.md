@@ -309,7 +309,10 @@ Options added 2026-12-14 (tested on synthetic genomes with planted LINEs and on 
                        branch (stop=no_shared_flank) instead of a fresh genome
                        search, which can pick up loci that match only the
                        newest end. Shorter pieces still re-search: that is how
-                       the walk passes 5'-truncated copies. Default 0.70; 0 = off.
+                       the walk passes 5'-truncated copies. Default 0 = off.
+                       Experimental: at 0.70 it stopped a squamate CR1 at its
+                       true 5' end (instead of running 10 kb on) but cut a
+                       human L1 773 bp short when only 14 loci were in the pool.
   --variant-select size|order
                        When a fork exceeds --max-variants keep the largest
                        clusters (size, default) or the first in cluster-file
