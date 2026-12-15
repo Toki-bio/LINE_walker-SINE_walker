@@ -1435,6 +1435,41 @@ def write_copy_profiles(finished, cand_path, genome, run_outdir, args,
     return dict(status='ok', table=prefix + '.tsv', plots=svgs)
 
 
+def tandem_cut(acc, seed_len, direction, min_run=1000, k=11, dmin=20,
+               dmax=2000, win=200, frac=0.5, step=10):
+    """Rule T2 (overshoot agent 2026-12-15): walking away from the seed, find
+    the first run of >= min_run bp whose sequence repeats what was already
+    walked (k-mers seen dmin-dmax bp nearer the seed). That is a tandem array,
+    not a LINE. Returns the number of bp to drop from the outer end (the
+    unit nearest the element is kept), 0 = no array."""
+    s = acc.upper() if direction == '5prime' else acc.upper()[::-1]
+    n = len(s)
+    if n < seed_len + min_run:
+        return 0
+    last, rep = {}, bytearray(n)
+    for i in range(n - k, -1, -1):
+        w = s[i:i + k]
+        if 'N' in w:
+            continue
+        v = last.setdefault(w, [])
+        if any(dmin <= j - i <= dmax for j in v[-60:]):
+            rep[i:i + k] = b'\x01' * k
+        v.append(i)
+    cs = [0]
+    for x in rep:
+        cs.append(cs[-1] + x)
+    st = None
+    for a in range(n - seed_len - win, -1, -step):
+        if cs[a + win] - cs[a] >= frac * win:
+            if st is None:
+                st = a
+            if st + win - a >= min_run:
+                return max(x for x in range(st, st + win) if rep[x]) + 1
+        else:
+            st = None
+    return 0
+
+
 def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
                        sear_wd, source_genome, source_sear_wd, args, run_outdir,
                        bank_stats=None):
@@ -1484,6 +1519,26 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
 
         while queue:
             acc, ext, bp, step, prev_hits_bed, ext_offset, hist = queue.pop(0)
+
+            if args.tandem_stop > 0 and ext:
+                cut = tandem_cut(acc, len(seed_seq), args.direction,
+                                 min_run=args.tandem_stop)
+                if cut:
+                    cut = min(cut, len(ext))
+                    piece = acc[:cut] if walking_5prime else acc[-cut:]
+                    write_fasta(os.path.join(
+                        run_outdir, f'tandem_array_{bp or "main"}.fa'),
+                        f'array_{bp or "main"}', piece)
+                    if walking_5prime:
+                        acc, ext = acc[cut:], ext[cut:]
+                    else:
+                        acc, ext = acc[:-cut], ext[:-cut]
+                    stop_detail[bp or 'main'] = dict(
+                        step=step - 1, status='tandem_array', dropped_bp=cut)
+                    print(f"  [branch {bp or 'main'}] TANDEM ARRAY: {cut} bp "
+                          f"dropped, one unit kept, branch ends")
+                    finished.append((acc, ext, bp, 'tandem_array'))
+                    continue
 
             if step > args.steps:
                 print(f"  [branch {bp or 'main'}] max steps reached")
@@ -1690,6 +1745,8 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
             walking_5prime)
         at_limit = [b or 'main' for a, e, b, r in finished if r == 'max_steps']
         log['hit_step_limit'] = at_limit
+        log['tandem_array'] = [b or 'main' for a, e, b, r in finished
+                               if r == 'tandem_array']
 
         log_path = os.path.join(run_outdir, 'walk_log.json')
         with open(log_path, 'w') as fh:
@@ -1711,6 +1768,14 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
             print(f"  Copy profile   : {log['copy_profile']['table']} "
                   f"(+ one .svg per branch)")
         print(f'  Log: {log_path}')
+        arr = [b or 'main' for a, e, b, r in finished if r == 'tandem_array']
+        if arr:
+            print(f"  NOTE: branch(es) {', '.join(arr)} ran into a tandem "
+                  f"array; the product keeps one unit.")
+            print('  The array may belong to the element (as the 5\' monomers '
+                  'of mouse L1) or be a satellite.')
+            print('  What was cut off is in tandem_array_<branch>.fa; '
+                  'it is the walk going round, not the real array length.')
         if at_limit:
             print(f"  WARNING: branch(es) {', '.join(at_limit)} stopped only "
                   f"at the step limit (--steps {args.steps}).")
@@ -1905,6 +1970,10 @@ def main():
                    help='Do not count genome copies along the finished '
                         'products (copy_profile.tsv and .svg; needs '
                         'minimap2; never changes the products)')
+
+    ap.add_argument('--tandem-stop', type=int, default=1000,
+                    help='End a branch when at least this many bp of the '
+                         'extension are a tandem array (default 1000; 0 = off)')
 
     g = ap.add_argument_group('system')
     g.add_argument('--threads',     type=int,   default=4,
