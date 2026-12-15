@@ -191,6 +191,26 @@ sequences (`[5′ extensions][seed][3′ extensions]`) are written to
 - `upstream/downstream` are strand-aware (TE-oriented), while `left/right`
   are absolute genomic-coordinate directions.
 
+### Where does the element end? Check the copy profile
+
+The walk does not always stop at the end of the element. On some real families
+it ran up to about 10 kb too far, until the `--steps` limit. No automatic end
+rule tested so far was reliable on new cases, so the tool reports instead:
+
+- A branch that stops only at the step limit (`stop=max_steps`) gives a
+  **WARNING** at the end of the run, and is listed in `walk_log.json` under
+  `hit_step_limit`. It is a reason to check, not proof of an overshoot; a
+  branch that stopped by itself can also be several hundred bp too long.
+- `copy_profile.tsv` and `copy_profile_<branch>.svg` show how many genome
+  copies (>= 150 bp at >= 85 % identity) each 200-bp window of the product has.
+  Going away from the seed, copies of a LINE should keep falling, because most
+  copies are truncated. Where the count turns flat for several kb, or rises
+  again, the walk has probably left the element. Old, diverged families can
+  show 0 copies everywhere at this identity.
+
+The profile needs `minimap2`; switch it off with `--no-copy-profile`. It never
+changes the products.
+
 ---
 
 ## SINE_walker options

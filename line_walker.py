@@ -23,10 +23,12 @@ Stop conditions:
   - --steps limit reached
 
 Dependencies: sear, samtools, bedtools, mafft, vsearch
+              (optional: minimap2 for the copy profile)
 """
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -1312,6 +1314,127 @@ def export_best_loci_for_candidates(finished, spanning_results, source_genome,
     return summary
 
 
+def copy_profile(product_fa, genome, out_prefix, threads, win=200, step=50,
+                 min_len=150, min_id=0.85):
+    """Genome copies of each window along each product.
+
+    Every `win`-bp window (every `step` bp) is mapped with minimap2; a copy is
+    one genome locus (target, strand, 1-kb bin) with >= min_len bp aligned at
+    >= min_id identity.  Writes <out_prefix>.tsv and returns
+    {name: [(window start, copies), ...]}.  Report only: nothing is trimmed.
+    """
+    seqs = read_multi_fasta(product_fa)
+    win_fa = out_prefix + '.windows.tmp.fa'
+    paf = out_prefix + '.windows.tmp.paf'
+    prof = {}
+    with open(win_fa, 'w') as fh:
+        for i, (name, seq) in enumerate(seqs):
+            starts = range(0, max(1, len(seq) - win + 1), step)
+            prof[i] = {x: set() for x in starts}
+            for x in starts:
+                fh.write(f'>{i}:{x}\n{seq[x:x + win].upper()}\n')
+    try:
+        with open(paf, 'w') as out:
+            r = subprocess.run(
+                ['minimap2', '-t', str(threads), '-c', '-x', 'sr', '-k', '13',
+                 '-w', '5', '-N', '20000', '-p', '0.3', '--secondary=yes',
+                 genome, win_fa],
+                stdout=out, stderr=subprocess.PIPE, text=True)
+        if r.returncode != 0:
+            raise RuntimeError('minimap2: ' + r.stderr.strip()[-200:])
+        with open(paf) as fh:
+            for line in fh:
+                f = line.split('\t')
+                if (int(f[3]) - int(f[2]) >= min_len
+                        and int(f[9]) >= min_id * int(f[10])):
+                    i, x = f[0].split(':')
+                    prof[int(i)][int(x)].add((f[5], f[4], int(f[7]) // 1000))
+    finally:
+        for t in (win_fa, paf):
+            if os.path.exists(t):
+                os.remove(t)
+    res = {}
+    with open(out_prefix + '.tsv', 'w') as fh:
+        fh.write('product\twindow_start\twindow_end\tcopies\n')
+        for i, (name, seq) in enumerate(seqs):
+            key = name.split()[0]
+            res[key] = [(x + 1, len(c)) for x, c in sorted(prof[i].items())]
+            for x, c in res[key]:
+                fh.write(f'{key}\t{x}\t{min(x + win - 1, len(seq))}\t{c}\n')
+    return res
+
+
+def profile_svg(path, name, length, prof, seed_start, seed_end, reason):
+    """Plain SVG of one copy profile (log scale), seed region shaded."""
+    W, H, L, R, T, B = 1000, 320, 60, 15, 40, 45
+    top = max([c for _, c in prof] + [10])
+    dec = 1
+    while 10 ** dec < top:
+        dec += 1
+
+    def px(x):
+        return L + (W - L - R) * x / max(1, length)
+
+    def py(c):
+        # 0 copies sits on its own line below 1
+        v = 0.0 if c < 1 else (math.log10(c) + 0.3) / (dec + 0.3)
+        return H - B - (H - T - B) * v
+
+    tick = next(t for t in (100, 200, 500, 1000, 2000, 5000, 10000, 10 ** 9)
+                if length / t <= 12)
+    o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" '
+         f'font-family="sans-serif" font-size="12">',
+         f'<rect width="{W}" height="{H}" fill="white"/>',
+         f'<text x="{L}" y="20" font-size="14">{name}: {length} bp, stop = '
+         f'{reason}{" (CHECK THE END)" if reason == "max_steps" else ""}'
+         f'</text>',
+         f'<rect x="{px(seed_start):.1f}" y="{T}" '
+         f'width="{px(seed_end) - px(seed_start):.1f}" height="{H - T - B}" '
+         f'fill="#dde7f3"/>',
+         f'<text x="{(px(seed_start) + px(seed_end)) / 2:.1f}" y="{T + 14}" '
+         f'text-anchor="middle">seed</text>']
+    for c in [0] + [10 ** i for i in range(dec + 1)]:
+        o.append(f'<line x1="{L}" x2="{W - R}" y1="{py(c):.1f}" '
+                 f'y2="{py(c):.1f}" stroke="#ddd"/><text x="{L - 6}" '
+                 f'y="{py(c) + 4:.1f}" text-anchor="end">{c}</text>')
+    for x in range(0, length + 1, tick):
+        o.append(f'<text x="{px(x):.1f}" y="{H - B + 16}" '
+                 f'text-anchor="middle">{x}</text>')
+    pts = ' '.join(f'{px(x + 99):.1f},{py(c):.1f}' for x, c in prof)
+    o.append(f'<polyline points="{pts}" fill="none" stroke="#1f5fa8" '
+             f'stroke-width="1.5"/>')
+    o.append(f'<text x="{(L + W - R) / 2}" y="{H - 8}" text-anchor="middle">'
+             f'product position (bp); line = genome copies of each 200-bp '
+             f'window, log scale</text></svg>')
+    with open(path, 'w') as fh:
+        fh.write('\n'.join(o) + '\n')
+
+
+def write_copy_profiles(finished, cand_path, genome, run_outdir, args,
+                        walking_5prime):
+    """Copy profile (TSV + one SVG per branch).  Never fails the walk."""
+    if not args.copy_profile:
+        return dict(status='off')
+    if shutil.which('minimap2') is None:
+        print('  WARNING: no copy profile: minimap2 is not on PATH')
+        return dict(status='no_minimap2')
+    prefix = os.path.join(run_outdir, 'copy_profile')
+    try:
+        prof = copy_profile(cand_path, genome, prefix, args.threads)
+        svgs = []
+        for acc, ext, bp, reason in finished:
+            name = f'LINE_{bp or "main"}'
+            a, b = ((len(ext), len(acc)) if walking_5prime
+                    else (0, len(acc) - len(ext)))
+            svg = f'{prefix}_{bp or "main"}.svg'
+            profile_svg(svg, name, len(acc), prof[name], a, b, reason)
+            svgs.append(os.path.basename(svg))
+    except Exception as exc:   # report only: the products are already written
+        print(f'  WARNING: copy profile failed ({str(exc)[:160]})')
+        return dict(status='failed', error=str(exc)[:300])
+    return dict(status='ok', table=prefix + '.tsv', plots=svgs)
+
+
 def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
                        sear_wd, source_genome, source_sear_wd, args, run_outdir,
                        bank_stats=None):
@@ -1562,6 +1685,12 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
             print(f"  WARNING: best-loci alignment failed ({str(exc)[:120]})")
             log['best_loci'] = dict(status='failed')
 
+        log['copy_profile'] = write_copy_profiles(
+            finished, cand_path, source_genome, run_outdir, args,
+            walking_5prime)
+        at_limit = [b or 'main' for a, e, b, r in finished if r == 'max_steps']
+        log['hit_step_limit'] = at_limit
+
         log_path = os.path.join(run_outdir, 'walk_log.json')
         with open(log_path, 'w') as fh:
             json.dump(log, fh, indent=2)
@@ -1578,7 +1707,18 @@ def run_walk_direction(direction, seed_name, seed_seq, walk_genome, walk_csizes,
             if res:
                 n, aln = res
                 print(f'  Spanning [{lbl}] : {n} loci aligned → {aln}')
+        if log['copy_profile'].get('status') == 'ok':
+            print(f"  Copy profile   : {log['copy_profile']['table']} "
+                  f"(+ one .svg per branch)")
         print(f'  Log: {log_path}')
+        if at_limit:
+            print(f"  WARNING: branch(es) {', '.join(at_limit)} stopped only "
+                  f"at the step limit (--steps {args.steps}).")
+            print('  The product may run several kb past the end of the '
+                  'element. Look at the copy profile:')
+            print('  going away from the seed, copies should keep falling; '
+                  'where they turn flat or rise again,')
+            print('  the walk has probably left the element.')
         print('=' * 60)
 
         return finished, log_path
@@ -1758,6 +1898,13 @@ def main():
                         'of a family are as diverged from each other as '
                         'they were at the seed; a handful of near-identical '
                         'loci is a duplicated unique flank (default 0.04)')
+
+    g = ap.add_argument_group('report')
+    g.add_argument('--no-copy-profile', dest='copy_profile',
+                   action='store_false', default=True,
+                   help='Do not count genome copies along the finished '
+                        'products (copy_profile.tsv and .svg; needs '
+                        'minimap2; never changes the products)')
 
     g = ap.add_argument_group('system')
     g.add_argument('--threads',     type=int,   default=4,
